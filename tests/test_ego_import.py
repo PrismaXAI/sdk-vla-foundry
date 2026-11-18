@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,12 +7,19 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
-from prismax import upload
+from prismax import resume, status, upload, wait_for_upload
 from prismax.ego import send_file
 from prismax.errors import PrismaxApiError, PrismaxValidationError
 
 
 class EgoTransferTest(unittest.TestCase):
+    def test_invalid_type_never_routes_to_robot_api(self):
+        with patch.object(importlib.import_module('prismax.upload'), '_build_client') as client:
+            for fn, args in [(upload, ('unused',)), (resume, (1, 'unused')), (status, (1,)), (wait_for_upload, (1,))]:
+                with self.subTest(fn=fn.__name__), self.assertRaises(PrismaxValidationError):
+                    fn(*args, data_type='egoo')
+            client.assert_not_called()
+
     def transfer(self, replies):
         api = Mock(timeout=10, retries=3, url='https://api.run.app')
         api.call.return_value = {'session_url': 'https://storage.googleapis.com/upload/test'}

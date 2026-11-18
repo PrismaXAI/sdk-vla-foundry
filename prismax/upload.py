@@ -521,8 +521,10 @@ def resume(
 ):
     if data_type == "ego":
         from .ego import import_folder
-        return import_folder(folder,None,"internal_import",base_url,import_token,timeout,retries,
-                             concurrency,wait,poll_interval,max_wait,resume_id=upload_id)
+        return import_folder(folder, None, "internal_import", base_url, import_token, timeout, retries,
+                             concurrency, wait, poll_interval, max_wait, resume_id=upload_id)
+    if data_type != "mcap_mp4":
+        raise PrismaxValidationError("Unsupported upload type.")
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
@@ -573,7 +575,9 @@ def resume(
 def status(upload_id, *, api_key=None, base_url=None, timeout=60, retries=3, data_type="mcap_mp4", import_token=None):
     if data_type == "ego":
         from .ego import ImportAPI
-        return ImportAPI(base_url,import_token,timeout,retries).status(upload_id)
+        return ImportAPI(base_url, import_token, timeout, retries).status(upload_id)
+    if data_type != "mcap_mp4":
+        raise PrismaxValidationError("Unsupported upload type.")
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
@@ -614,7 +618,9 @@ def wait_for_upload(
 ):
     if data_type == "ego":
         from .ego import ImportAPI
-        return ImportAPI(base_url,import_token,timeout,retries).wait(upload_id,poll_interval,max_wait)
+        return ImportAPI(base_url, import_token, timeout, retries).wait(upload_id, poll_interval, max_wait)
+    if data_type != "mcap_mp4":
+        raise PrismaxValidationError("Unsupported upload type.")
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
