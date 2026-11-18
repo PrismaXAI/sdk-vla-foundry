@@ -1,0 +1,327 @@
+"""Internal Ego import. Video bytes go directly to GCS resumable sessions."""
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+from threading import Lock
+from urllib.parse import unquote, urlsplit
+
+import requests
+
+from .errors import PrismaxApiError, PrismaxValidationError
+
+CHUNK = 8 * 1024 * 1024
+TERMINAL = {'READY', 'PARTIALLY_READY', 'FAILED'}
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def describe(path, sensor):
+    try:
+        import google_crc32c
+    except ImportError as exc:
+        raise PrismaxValidationError('Install prismax[ego] for internal imports.') from exc
+    sha, crc = hashlib.sha256(), google_crc32c.Checksum()
+    with path.open('rb') as handle:
+        for block in iter(lambda: handle.read(CHUNK), b''):
+            sha.update(block)
+            crc.update(block)
+    try:
+        result = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(path)],
+                                capture_output=True, text=True, check=True, timeout=120)
+        duration = float(result.stdout.strip())
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise PrismaxValidationError(f'Cannot read duration with ffprobe: {path.name}') from exc
+    return dict(relative_path=path.name, sensor_id=sensor, size_bytes=path.stat().st_size, duration_seconds=duration,
+                sha256=sha.hexdigest(), crc32c=base64.b64encode(crc.digest()).decode())
+
+
+def scan(folder, cache=None):
+    root = Path(folder).resolve()
+    episodes, paths = [], {}
+    for source in sorted(root.rglob('manifest.json')):
+        try:
+            manifest = json.loads(source.read_text(encoding='utf-8-sig'))
+            key = str(source.parent.relative_to(root).as_posix()) if source.parent != root else root.name
+            files = []
+            for video in manifest['videos']:
+                name = PurePosixPath(unquote(urlsplit(video['url']).path)).name
+                path = (source.parent / name).resolve()
+                if path.parent != source.parent or not path.is_file():
+                    raise ValueError(f'Missing local video {name}')
+                files.append(cache.describe(path, video['sensor_id']) if cache else describe(path, video['sensor_id']))
+                paths[key, name] = path
+            episodes.append(dict(episode_key=key, manifest=manifest, files=files))
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise PrismaxValidationError(f'{source}: {exc}') from exc
+    if not episodes:
+        raise PrismaxValidationError('Expected manifest.json in the episode folder(s).')
+    return episodes, paths
+
+
+class ImportAPI:
+    def __init__(self, url, token, timeout, retries):
+        self.url = (url or os.getenv('PRISMAX_EGO_URL', '')).rstrip('/')
+        self.token = token or os.getenv('PRISMAX_EGO_IMPORT_TOKEN')
+        if not self.url.startswith('https://') or not self.token:
+            raise PrismaxValidationError('Configure the HTTPS PRISMAX_EGO_URL and PRISMAX_EGO_IMPORT_TOKEN.')
+        self.timeout, self.retries = timeout, max(1, retries)
+        self._identity = None
+        self._identity_lock = Lock()
+
+    def headers(self):
+        from google.auth.compute_engine import IDTokenCredentials
+        from google.auth.transport.requests import Request
+        with self._identity_lock:
+            transport = Request()
+            if self._identity is None:
+                self._identity = IDTokenCredentials(transport, self.url, use_metadata_identity_endpoint=True)
+            if not self._identity.valid:
+                self._identity.refresh(transport)
+            return {'Authorization': 'Bearer ' + self.token,
+                    'X-Serverless-Authorization': 'Bearer ' + self._identity.token}
+
+    def call(self, method, path, payload=None):
+        for attempt in range(self.retries):
+            try:
+                response = requests.request(method, self.url + '/v1/ego/uploads' + path, json=payload,
+                                            headers=self.headers(), timeout=self.timeout, allow_redirects=False)
+                if 200 <= response.status_code < 300:
+                    return response.json() if response.content else {}
+                if response.status_code not in (408, 429) and response.status_code < 500:
+                    raise PrismaxApiError(f'Ego API {response.status_code}: {response.text[:250]}')
+                reason = f'HTTP {response.status_code}'
+            except requests.RequestException as exc:
+                reason = type(exc).__name__
+            if attempt + 1 < self.retries:
+                time.sleep(min(2**attempt, 8))
+        raise PrismaxApiError(f'Ego API unavailable: {reason}')
+
+    def status(self, uid):
+        return self.call('GET', f'/{int(uid)}')
+
+    def wait(self, uid, interval, maximum):
+        end = time.monotonic() + maximum
+        while True:
+            result = self.status(uid)
+            if result['status'] in TERMINAL:
+                return result
+            if time.monotonic() >= end:
+                raise PrismaxApiError(f'Timed out waiting for Ego upload {uid}')
+            time.sleep(min(max(0.1, interval), max(0, end - time.monotonic())))
+
+
+class Checkpoints:
+    """Session URIs are bearer credentials. Keep them in the importing user's profile."""
+
+    def __init__(self):
+        root = Path(os.getenv('LOCALAPPDATA') or Path.home()) / '.prismax'
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = root / 'ego-resume.sqlite3'
+        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        with self.connect() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS local_files (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, details TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, uri TEXT NOT NULL)')
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=20)
+
+    def describe(self, path, sensor):
+        def stamp():
+            stat = path.stat()
+            return canonical([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+        before = stamp()
+        with self.connect() as db:
+            row = db.execute('SELECT details FROM local_files WHERE path=? AND stamp=?',
+                             (str(path), before)).fetchone()
+            if row:
+                return dict(json.loads(row[0]), sensor_id=sensor)
+            details = describe(path, sensor)
+            if stamp() != before:
+                raise PrismaxValidationError(f'Video changed during hashing: {path.name}')
+            db.execute('INSERT OR REPLACE INTO local_files VALUES (?,?,?)',
+                       (str(path), before, canonical(details)))
+            return details
+
+    def session(self, key, uri=None):
+        with self.connect() as db:
+            if uri is None:
+                row = db.execute('SELECT uri FROM sessions WHERE id=?', (key,)).fetchone()
+                return row[0] if row else None
+            if uri:
+                db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (key, uri))
+            else:
+                db.execute('DELETE FROM sessions WHERE id=?', (key,))
+
+
+def send_file(api, endpoint, local, file, state, report):
+    size = file['size_bytes']
+    key = canonical([api.url, endpoint, file['relative_path'], file['sha256']])
+    uri = state.session(key)
+    failures = 0
+    high_water = -1
+    offset = None
+    with local.open('rb') as handle, requests.Session() as transport:
+        while failures < api.retries:
+            if not uri:
+                session = api.call('POST', endpoint + '/file', {'relative_path': file['relative_path']})
+                if session.get('skip'):
+                    state.session(key, '')
+                    report(size)
+                    return
+                uri = session['session_url']
+                if not uri.startswith('https://storage.googleapis.com/'):
+                    raise PrismaxApiError('Unexpected storage upload endpoint')
+                state.session(key, uri)
+                offset = 0
+            if offset is None or offset == size:
+                data, span = b'', f'bytes */{size}'
+            else:
+                handle.seek(offset)
+                data = handle.read(min(CHUNK, size - offset))
+                if not data:
+                    raise PrismaxValidationError('Local video changed while uploading')
+                span = f'bytes {offset}-{offset+len(data)-1}/{size}'
+            try:
+                headers = {'Content-Range': span}
+                if data and offset + len(data) == size:
+                    headers['X-Goog-Hash'] = 'crc32c=' + file['crc32c']
+                response = transport.put(uri, data=data, headers=headers, timeout=api.timeout, allow_redirects=False)
+                if response.status_code in (200, 201):
+                    state.session(key, '')
+                    report(size)
+                    return
+                if response.status_code == 308:
+                    received = response.headers.get('Range')
+                    match = re.fullmatch(r'bytes=0-(\d+)', received or '')
+                    if received and not match:
+                        raise PrismaxApiError('Invalid resumable offset')
+                    new = int(match.group(1)) + 1 if match else 0
+                    if new > size:
+                        raise PrismaxApiError('Invalid resumable offset')
+                    if new > high_water:
+                        high_water, failures = new, 0
+                    elif data or new == size:
+                        failures += 1
+                    offset = new
+                    report(offset)
+                    continue
+                if response.status_code in (404, 410, 412):
+                    state.session(key, '')
+                    uri = None
+                    high_water = -1
+                elif response.status_code < 500 and response.status_code not in (408, 429):
+                    raise PrismaxApiError(f'GCS rejected {local.name}: HTTP {response.status_code}')
+            except requests.RequestException:
+                pass  # Query server offset before sending any more bytes.
+            failures += 1
+            offset = None
+            time.sleep(min(2**(failures - 1), 8))
+    raise PrismaxApiError(f'Transfer interrupted for {local.name}. Resume the same batch.')
+
+
+def import_folder(folder, operator, source, url, token, timeout, retries, concurrency, wait, interval, maximum,
+                  batch_key=None, resume_id=None):
+    if source != 'internal_import':
+        raise PrismaxValidationError('Ego currently accepts authenticated internal_import uploads.')
+    api = ImportAPI(url, token, timeout, retries)
+    existing = api.status(resume_id) if resume_id is not None else None
+    if existing:
+        if existing['status'] in TERMINAL:
+            return existing
+        operator = existing['user_id']
+        batch_key = existing['idempotency_key']
+    if not operator:
+        raise PrismaxValidationError('operator_user_id is required')
+    state = Checkpoints()
+    episodes, paths = scan(folder, state)
+    body = dict(operator_user_id=operator, upload_source=source, episodes=episodes)
+    body['idempotency_key'] = batch_key or hashlib.sha256(canonical(body).encode()).hexdigest()
+    if existing and hashlib.sha256(canonical(body).encode()).hexdigest() != existing['request_sha256']:
+        raise PrismaxValidationError('Local input differs from registered batch')
+    uid = resume_id if existing else api.call('POST', '', body)['upload_id']
+    record = existing or api.status(uid)
+    if record['status'] in TERMINAL:
+        return record
+    indexed = {ep['episode_key']: ep for ep in record['episodes']}
+    counts = {}
+    lock = Lock()
+    last = 0.
+
+    def report(key, value, force=False):
+        nonlocal last
+        with lock:
+            counts[key] = value
+            if force or time.monotonic() - last >= 15:
+                api.call('POST', f'/{uid}/progress', {'uploaded_size_bytes': sum(counts.values())})
+                last = time.monotonic()
+    for ep in episodes:
+        key = ep['episode_key']
+        row = indexed[key]
+        if row['status'] != 'UPLOADING':
+            if row.get('uploaded_at'):
+                for f in ep['files']:
+                    counts[key, f['relative_path']] = f['size_bytes']
+            continue
+        endpoint = f"/{uid}/episodes/{row['episode_id']}"
+
+        def transfer(f):
+            name = f['relative_path']
+            send_file(api, endpoint, paths[key, name], f, state, lambda n: report((key, name), n))
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(8, concurrency))) as pool:
+                list(pool.map(transfer, ep['files']))
+            api.call('POST', endpoint + '/commit', {})
+        except (OSError, PrismaxApiError) as exc:
+            raise PrismaxApiError(f'Ego upload {uid} interrupted. Resume with the same folder and upload ID. {exc}',
+                                 details={'upload_id': uid}) from exc
+    report(('batch', ''), 0, True)
+    return api.wait(uid, interval, maximum) if wait else api.status(uid)
+
+
+def main():
+    import argparse
+    from getpass import getpass
+    from . import upload, resume, status
+    parser = argparse.ArgumentParser(description='Import Ego recordings from the GCE transfer station')
+    parser.add_argument('--folder', type=Path)
+    parser.add_argument('--operator', type=int)
+    parser.add_argument('--batch-key')
+    parser.add_argument('--resume', type=int, metavar='UPLOAD_ID')
+    parser.add_argument('--status', type=int, metavar='UPLOAD_ID')
+    parser.add_argument('--summary', action='store_true')
+    parser.add_argument('--wait', action='store_true')
+    args = parser.parse_args()
+    token = os.environ.get('PRISMAX_EGO_IMPORT_TOKEN') or getpass('Internal import token: ')
+    options = dict(data_type='ego', import_token=token)
+    if args.status is not None:
+        result = status(args.status, **options)
+    elif args.summary:
+        suffix = '?operator_user_id=' + str(args.operator) if args.operator is not None else ''
+        result = ImportAPI(None, token, 60, 3).call('GET', suffix)
+    elif args.folder is None:
+        parser.error('--folder is required for uploads')
+    elif args.resume is not None:
+        result = resume(args.resume, args.folder, wait=args.wait, **options)
+    elif args.operator is None:
+        parser.error('--operator is required to start a new batch')
+    else:
+        result = upload(args.folder, operator_user_id=args.operator, idempotency_key=args.batch_key,
+                        upload_source='internal_import', wait=args.wait, **options)
+    print(json.dumps(result, indent=2))
+    return 2 if result.get('status') in ('PARTIALLY_READY', 'FAILED') else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

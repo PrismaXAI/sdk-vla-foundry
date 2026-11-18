@@ -426,7 +426,9 @@ def upload(
     task_id=None,
     scenario=None,
     task_name=None,
-    serial_number,
+    serial_number=None,
+    data_type="mcap_mp4", upload_source=None, operator_user_id=None,
+    import_token=None, idempotency_key=None,
     job_id=None,
     api_key=None,
     base_url=None,
@@ -439,6 +441,14 @@ def upload(
     concurrency=5,
     retries=3,
 ):
+    if data_type == "ego":
+        from .ego import import_folder
+        if job_id is not None or task_id is not None:
+            raise PrismaxValidationError("Ego imports read tasks from manifest; job binding is reserved.")
+        return import_folder(folder, operator_user_id, upload_source, base_url, import_token,
+                             timeout, retries, concurrency, wait, poll_interval, max_wait, idempotency_key)
+    if data_type != "mcap_mp4" or upload_source not in (None, "sdk"):
+        raise PrismaxValidationError("Unsupported upload type or source.")
     if not serial_number:
         raise PrismaxValidationError("serial_number is required.")
     client = _build_client(
@@ -497,6 +507,7 @@ def resume(
     upload_id,
     folder,
     *,
+    data_type="mcap_mp4", import_token=None,
     api_key=None,
     base_url=None,
     wait=False,
@@ -508,6 +519,10 @@ def resume(
     concurrency=5,
     retries=3,
 ):
+    if data_type == "ego":
+        from .ego import import_folder
+        return import_folder(folder,None,"internal_import",base_url,import_token,timeout,retries,
+                             concurrency,wait,poll_interval,max_wait,resume_id=upload_id)
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
@@ -555,7 +570,10 @@ def resume(
     return _public_session_result(session)
 
 
-def status(upload_id, *, api_key=None, base_url=None, timeout=60, retries=3):
+def status(upload_id, *, api_key=None, base_url=None, timeout=60, retries=3, data_type="mcap_mp4", import_token=None):
+    if data_type == "ego":
+        from .ego import ImportAPI
+        return ImportAPI(base_url,import_token,timeout,retries).status(upload_id)
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
@@ -585,6 +603,7 @@ def recent_uploads(*, limit=10, api_key=None, base_url=None, timeout=60, retries
 def wait_for_upload(
     upload_id,
     *,
+    data_type="mcap_mp4", import_token=None,
     api_key=None,
     base_url=None,
     poll_interval=10,
@@ -593,6 +612,9 @@ def wait_for_upload(
     retries=3,
     max_poll_errors=DEFAULT_POLL_ERROR_LIMIT,
 ):
+    if data_type == "ego":
+        from .ego import ImportAPI
+        return ImportAPI(base_url,import_token,timeout,retries).wait(upload_id,poll_interval,max_wait)
     client = _build_client(
         api_key=api_key,
         base_url=base_url,
