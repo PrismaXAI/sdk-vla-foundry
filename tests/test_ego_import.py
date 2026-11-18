@@ -1,5 +1,6 @@
 import hashlib
 import importlib
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,11 +9,20 @@ from unittest.mock import Mock, patch
 
 import requests
 from prismax import resume, status, upload, wait_for_upload
-from prismax.ego import send_file
+from prismax.ego import ImportAPI, send_file
 from prismax.errors import PrismaxApiError, PrismaxValidationError
 
 
 class EgoTransferTest(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('google') and importlib.util.find_spec('google.auth'), 'requires Ego extras')
+    def test_station_passes_signed_identity_to_api(self):
+        api = ImportAPI('https://ego.test', 'import-secret', 10, 1)
+        api._identity = Mock(valid=True, token='signed-token')
+        headers = api.headers()
+        self.assertEqual(headers['Authorization'], 'Bearer import-secret')
+        self.assertEqual(headers['X-Prismax-Import-Identity'], 'Bearer signed-token')
+        self.assertEqual(headers['X-Serverless-Authorization'], 'Bearer signed-token')
+
     def test_invalid_type_never_routes_to_robot_api(self):
         with patch.object(importlib.import_module('prismax.upload'), '_build_client') as client:
             for fn, args in [(upload, ('unused',)), (resume, (1, 'unused')), (status, (1,)), (wait_for_upload, (1,))]:

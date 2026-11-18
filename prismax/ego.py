@@ -90,7 +90,8 @@ class ImportAPI:
             if not self._identity.valid:
                 self._identity.refresh(transport)
             return {'Authorization': 'Bearer ' + self.token,
-                    'X-Serverless-Authorization': 'Bearer ' + self._identity.token}
+                    'X-Serverless-Authorization': 'Bearer ' + self._identity.token,
+                    'X-Prismax-Import-Identity': 'Bearer ' + self._identity.token}
 
     def call(self, method, path, payload=None):
         for attempt in range(self.retries):
