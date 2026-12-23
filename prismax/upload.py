@@ -428,7 +428,7 @@ def upload(
     task_name=None,
     serial_number=None,
     data_type="mcap_mp4", upload_source=None, operator_user_id=None,
-    import_token=None, idempotency_key=None,
+    import_token=None, idempotency_key=None, station_id=None,
     job_id=None,
     api_key=None,
     base_url=None,
@@ -443,10 +443,10 @@ def upload(
 ):
     if data_type == "ego":
         from .ego import import_folder
-        if job_id is not None or task_id is not None:
-            raise PrismaxValidationError("Ego imports read tasks from manifest; job binding is reserved.")
+        if job_id is not None:
+            raise PrismaxValidationError("Ego job binding is reserved.")
         return import_folder(folder, operator_user_id, upload_source, base_url, import_token,
-                             timeout, retries, concurrency, wait, poll_interval, max_wait, idempotency_key)
+                             timeout, retries, concurrency, wait, poll_interval, max_wait, idempotency_key, task_id=task_id, station_id=station_id)
     if data_type != "mcap_mp4" or upload_source not in (None, "sdk"):
         raise PrismaxValidationError("Unsupported upload type or source.")
     if not serial_number:

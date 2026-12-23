@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
+from .ego_source import sources, check_duration, validate_task, task_number
 from .errors import PrismaxApiError, PrismaxValidationError
 
 CHUNK = 8 * 1024 * 1024
@@ -47,26 +48,32 @@ def describe(path, sensor):
                 sha256=sha.hexdigest(), crc32c=base64.b64encode(crc.digest()).decode())
 
 
-def scan(folder, cache=None):
+def scan(folder, cache=None, task_id=None, project=None):
     root = Path(folder).resolve()
     episodes, paths = [], {}
-    for source in sorted(root.rglob('manifest.json')):
-        try:
-            manifest = json.loads(source.read_text(encoding='utf-8-sig'))
-            key = str(source.parent.relative_to(root).as_posix()) if source.parent != root else root.name
+    try:
+        inputs = list(sources(root))
+        for source, key, manifest in inputs:
+            if task_id is not None:
+                validate_task(manifest, task_number(task_id))
+                if project and project != manifest['project']:
+                    raise PrismaxValidationError('Wrong task project')
+        for source, key, manifest in inputs:
             files = []
             for video in manifest['videos']:
                 name = PurePosixPath(unquote(urlsplit(video['url']).path)).name
                 path = (source.parent / name).resolve()
-                if path.parent != source.parent or not path.is_file():
+                if path.parent != source.parent or path.name != name or not path.is_file():
                     raise ValueError(f'Missing local video {name}')
                 files.append(cache.describe(path, video['sensor_id']) if cache else describe(path, video['sensor_id']))
                 paths[key, name] = path
+            if task_id is not None:
+                check_duration(files)
             episodes.append(dict(episode_key=key, manifest=manifest, files=files))
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            raise PrismaxValidationError(f'{source}: {exc}') from exc
-    if not episodes:
-        raise PrismaxValidationError('Expected manifest.json in the episode folder(s).')
+    except PrismaxValidationError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise PrismaxValidationError('Invalid Ego recording metadata') from exc
     return episodes, paths
 
 
@@ -108,6 +115,10 @@ class ImportAPI:
             if attempt + 1 < self.retries:
                 time.sleep(min(2**attempt, 8))
         raise PrismaxApiError(f'Ego API unavailable: {reason}')
+
+    def tasks(self, project='testing'):
+        from urllib.parse import urlencode
+        return self.call('GET', '/tasks?' + urlencode({'project': project}))['tasks']
 
     def status(self, uid):
         return self.call('GET', f'/{int(uid)}')
@@ -233,7 +244,7 @@ def send_file(api, endpoint, local, file, state, report):
 
 
 def import_folder(folder, operator, source, url, token, timeout, retries, concurrency, wait, interval, maximum,
-                  batch_key=None, resume_id=None):
+                  batch_key=None, resume_id=None, task_id=None, station_id=None):
     if source != 'internal_import':
         raise PrismaxValidationError('Ego currently accepts authenticated internal_import uploads.')
     api = ImportAPI(url, token, timeout, retries)
@@ -243,11 +254,22 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
             return existing
         operator = existing['user_id']
         batch_key = existing['idempotency_key']
+        task_id, station_id = existing.get('task_id'), existing.get('station_id')
+    else:
+        task_id = task_number(task_id)
+        station_id = station_id or os.environ.get('PRISMAX_EGO_STATION_ID')
+        if not station_id:
+            raise PrismaxValidationError('station_id is required')
+
     if not operator:
         raise PrismaxValidationError('operator_user_id is required')
     state = Checkpoints()
-    episodes, paths = scan(folder, state)
+    episodes, paths = scan(folder, state, task_id)
+    if not existing and not any(t['task_id'] == task_id for t in api.tasks(episodes[0]['manifest']['project'])):
+        raise PrismaxValidationError('Unknown or inactive task_id')
     body = dict(operator_user_id=operator, upload_source=source, episodes=episodes)
+    if task_id is not None:
+        body.update(task_id=task_id, station_id=station_id)
     body['idempotency_key'] = batch_key or hashlib.sha256(canonical(body).encode()).hexdigest()
     if existing and hashlib.sha256(canonical(body).encode()).hexdigest() != existing['request_sha256']:
         raise PrismaxValidationError('Local input differs from registered batch')
@@ -255,7 +277,7 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
     record = existing or api.status(uid)
     if record['status'] in TERMINAL:
         return record
-    indexed = {ep['episode_key']: ep for ep in record['episodes']}
+    indexed = {ep.get('source_episode_id') or ep['episode_key']: ep for ep in record['episodes']}
     counts = {}
     lock = Lock()
     last = 0.
@@ -298,6 +320,8 @@ def main():
     parser = argparse.ArgumentParser(description='Import Ego recordings from the GCE transfer station')
     parser.add_argument('--folder', type=Path)
     parser.add_argument('--operator', type=int)
+    parser.add_argument('--task-id', type=int)
+    parser.add_argument('--station-id')
     parser.add_argument('--batch-key')
     parser.add_argument('--resume', type=int, metavar='UPLOAD_ID')
     parser.add_argument('--status', type=int, metavar='UPLOAD_ID')
@@ -318,7 +342,7 @@ def main():
     elif args.operator is None:
         parser.error('--operator is required to start a new batch')
     else:
-        result = upload(args.folder, operator_user_id=args.operator, idempotency_key=args.batch_key,
+        result = upload(args.folder, task_id=args.task_id, station_id=args.station_id, operator_user_id=args.operator, idempotency_key=args.batch_key,
                         upload_source='internal_import', wait=args.wait, **options)
     print(json.dumps(result, indent=2))
     return 2 if result.get('status') in ('PARTIALLY_READY', 'FAILED') else 0
