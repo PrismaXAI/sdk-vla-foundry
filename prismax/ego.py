@@ -1,4 +1,4 @@
-"""Internal Ego import. Video bytes go directly to GCS resumable sessions."""
+"""Internal Ego import. Upload each episode's videos and then its manifest directly to GCS."""
 import base64
 import hashlib
 import json
@@ -24,6 +24,56 @@ TERMINAL = {'READY', 'PARTIALLY_READY', 'FAILED'}
 
 def canonical(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def build_ego_manifest(record, row, episode):
+    """Build the public v3 file list from local data and stable registration fields."""
+    if row.get('manifest_version') != 3 or not row.get('created_at_utc'):
+        raise PrismaxValidationError('The Ego API must support direct v3 manifest uploads')
+    source = episode['manifest']
+    raw = source.get('source_metadata', {})
+    meta = {k: raw[k] for k in ('collector_id', 'metadata_schema_version') if k in raw}
+    meta['activity_tags'] = raw.get('activity_tags', source['metadata'].get(
+        'activity_tags', {'task': source['metadata']['episode']['task']}))
+    files = []
+    for f in episode['files']:
+        sensor = f['sensor_id']
+        stem = {'left-wrist': 'left_wrist', 'right-wrist': 'right_wrist'}.get(sensor, sensor)
+        suffix = PurePosixPath(f['relative_path']).suffix.lower()
+        files.append(dict(relative_path=row['episode_key'] + '/' + stem + suffix,
+                          sensor_id=sensor, size_bytes=f['size_bytes'],
+                          content_type='video/mp4' if suffix == '.mp4' else 'application/octet-stream'))
+    return dict(manifest_version=3, upload_id=record['upload_id'], episode_key=row['episode_key'],
+                task_id=row['task_id'], vm_id=record['vm_id'], created_at_utc=row['created_at_utc'],
+                metadata=meta, files=files)
+
+
+def send_manifest(api, endpoint, manifest):
+    """A small, immutable final object. Recheck existence after an ambiguous PUT."""
+    import google_crc32c
+    body = canonical(manifest).encode()
+    size = len(body)
+    crc = base64.b64encode(google_crc32c.Checksum(body).digest()).decode()
+    headers = {'Content-Type': 'application/json', 'X-Goog-Hash': 'crc32c=' + crc,
+               'Content-Range': f'bytes 0-{size - 1}/{size}'}
+    for attempt in range(api.retries):
+        session = api.call('POST', endpoint + '/manifest', {'size_bytes': size})
+        if session.get('skip'):
+            return
+        url = session.get('session_url', '')
+        if not url.startswith('https://storage.googleapis.com/'):
+            raise PrismaxApiError('Unexpected storage upload endpoint')
+        try:
+            res = requests.put(url, data=body, headers=headers, timeout=api.timeout, allow_redirects=False)
+            if res.status_code in (200, 201):
+                return
+            if res.status_code < 500 and res.status_code not in (308, 404, 408, 410, 412, 429):
+                raise PrismaxApiError(f'GCS rejected _MANIFEST.json: HTTP {res.status_code}')
+        except requests.RequestException:
+            pass  # Do not expose the session URI in exceptions.
+        if attempt + 1 < api.retries:
+            time.sleep(min(2**attempt, 8))
+    raise PrismaxApiError('Manifest transfer interrupted. Resume the same upload.')
 
 
 def describe(path, sensor):
@@ -305,6 +355,7 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
                     counts[key, f['relative_path']] = f['size_bytes']
             continue
         endpoint = f"/{uid}/episodes/{row['episode_id']}"
+        manifest = build_ego_manifest(record, row, ep)
 
         def transfer(f):
             name = f['relative_path']
@@ -312,7 +363,7 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
         try:
             with ThreadPoolExecutor(max_workers=max(1, min(8, concurrency))) as pool:
                 list(pool.map(transfer, ep['files']))
-            api.call('POST', endpoint + '/commit', {})
+            send_manifest(api, endpoint, manifest)
         except (OSError, PrismaxApiError) as exc:
             raise PrismaxApiError(f'Ego upload {uid} interrupted. Resume with the same folder and upload ID. {exc}',
                                  details={'upload_id': uid}) from exc
