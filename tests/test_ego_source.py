@@ -59,13 +59,30 @@ class SourceTests(unittest.TestCase):
             api.return_value.tasks.return_value=[dict(task_id=8)]
             with self.assertRaisesRegex(PrismaxValidationError, 'inactive'):
                 upload(self.root, data_type='ego', upload_source='internal_import',
-                       operator_user_id=37, station_id='TEST-01', task_id=7)
+                       operator_user_id=37, vm_id='TEST-01', task_id=7)
             api.return_value.call.assert_not_called()
 
     def test_conflicting_nested_id_cannot_silently_override(self):
         self.add('a', task_id=7, activity_tags=dict(self.meta['activity_tags'], task_id=8))
         with self.assertRaisesRegex(PrismaxValidationError, 'Conflicting'):
             ego.scan(self.root, self.cache, 7)
+
+    def test_ego_vm_id_and_retry(self):
+        self.add('a')
+        with patch.object(ego, 'Checkpoints', return_value=self.cache), patch.object(ego, 'ImportAPI') as api:
+            client = api.return_value
+            client.tasks.return_value = [dict(task_id=7)]
+            client.call.return_value = dict(upload_id=1)
+            client.status.return_value = dict(status='READY')
+            args = dict(data_type='ego', upload_source='internal_import', operator_user_id=37, task_id=7)
+            upload(self.root, vm_id='TEST-01', **args)
+            body = client.call.call_args.args[2]
+            self.assertEqual(body['vm_id'], 'TEST-01')
+            self.assertNotIn('station_id', body)
+            upload(self.root, station_id='TEST-01', **args)
+            self.assertEqual(client.call.call_args.args[2], body)
+            with self.assertRaisesRegex(PrismaxValidationError, 'Conflicting'):
+                upload(self.root, vm_id='TEST-02', station_id='TEST-01', **args)
 
     def test_legacy_manifest(self):
         (self.root/'head.mp4').touch()

@@ -22,7 +22,7 @@ from .upload import (
     wait_for_upload,
 )
 
-__version__ = "0.4.0.dev3"
+__version__ = "0.4.0.dev4"
 
 __all__ = [
     "PrismaXClient",

@@ -15,7 +15,7 @@ from prismax.errors import PrismaxApiError, PrismaxValidationError
 
 class EgoTransferTest(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec('google') and importlib.util.find_spec('google.auth'), 'requires Ego extras')
-    def test_station_passes_signed_identity_to_api(self):
+    def test_vm_passes_signed_identity_to_api(self):
         api = ImportAPI('https://ego.test', 'import-secret', 10, 1)
         api._identity = Mock(valid=True, token='signed-token')
         headers = api.headers()

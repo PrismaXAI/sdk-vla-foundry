@@ -244,7 +244,7 @@ def send_file(api, endpoint, local, file, state, report):
 
 
 def import_folder(folder, operator, source, url, token, timeout, retries, concurrency, wait, interval, maximum,
-                  batch_key=None, resume_id=None, task_id=None, station_id=None):
+                  batch_key=None, resume_id=None, task_id=None, vm_id=None, station_id=None):
     if source != 'internal_import':
         raise PrismaxValidationError('Ego currently accepts authenticated internal_import uploads.')
     api = ImportAPI(url, token, timeout, retries)
@@ -254,12 +254,14 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
             return existing
         operator = existing['user_id']
         batch_key = existing['idempotency_key']
-        task_id, station_id = existing.get('task_id'), existing.get('station_id')
+        task_id, vm_id = existing.get('task_id'), existing.get('vm_id', existing.get('station_id'))
     else:
         task_id = task_number(task_id)
-        station_id = station_id or os.environ.get('PRISMAX_EGO_STATION_ID')
-        if not station_id:
-            raise PrismaxValidationError('station_id is required')
+        if station_id is not None and vm_id is not None and vm_id != station_id:
+            raise PrismaxValidationError('Conflicting VM IDs')
+        vm_id = vm_id or station_id or os.environ.get('PRISMAX_EGO_VM_ID') or os.environ.get('PRISMAX_EGO_STATION_ID')
+        if not vm_id:
+            raise PrismaxValidationError('vm_id is required')
 
     if not operator:
         raise PrismaxValidationError('operator_user_id is required')
@@ -269,9 +271,14 @@ def import_folder(folder, operator, source, url, token, timeout, retries, concur
         raise PrismaxValidationError('Unknown or inactive task_id')
     body = dict(operator_user_id=operator, upload_source=source, episodes=episodes)
     if task_id is not None:
-        body.update(task_id=task_id, station_id=station_id)
-    body['idempotency_key'] = batch_key or hashlib.sha256(canonical(body).encode()).hexdigest()
-    if existing and hashlib.sha256(canonical(body).encode()).hexdigest() != existing['request_sha256']:
+        body.update(task_id=task_id, vm_id=vm_id)
+    # Keep the automatic key stable for retries of dev3 uploads.
+    legacy = dict(body)
+    if 'vm_id' in legacy:
+        legacy['station_id'] = legacy.pop('vm_id')
+    body['idempotency_key'] = legacy['idempotency_key'] = batch_key or hashlib.sha256(canonical(legacy).encode()).hexdigest()
+    if existing and not any(hashlib.sha256(canonical(candidate).encode()).hexdigest() == existing['request_sha256']
+                            for candidate in (body, legacy)):
         raise PrismaxValidationError('Local input differs from registered batch')
     uid = resume_id if existing else api.call('POST', '', body)['upload_id']
     record = existing or api.status(uid)
@@ -317,11 +324,13 @@ def main():
     import argparse
     from getpass import getpass
     from . import upload, resume, status
-    parser = argparse.ArgumentParser(description='Import Ego recordings from the GCE transfer station')
+    parser = argparse.ArgumentParser(description='Import Ego recordings from the Ego VM')
     parser.add_argument('--folder', type=Path)
     parser.add_argument('--operator', type=int)
     parser.add_argument('--task-id', type=int)
-    parser.add_argument('--station-id')
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument('--vm-id')
+    identity.add_argument('--station-id', dest='vm_id', help=argparse.SUPPRESS)
     parser.add_argument('--batch-key')
     parser.add_argument('--resume', type=int, metavar='UPLOAD_ID')
     parser.add_argument('--status', type=int, metavar='UPLOAD_ID')
@@ -342,7 +351,7 @@ def main():
     elif args.operator is None:
         parser.error('--operator is required to start a new batch')
     else:
-        result = upload(args.folder, task_id=args.task_id, station_id=args.station_id, operator_user_id=args.operator, idempotency_key=args.batch_key,
+        result = upload(args.folder, task_id=args.task_id, vm_id=args.vm_id, operator_user_id=args.operator, idempotency_key=args.batch_key,
                         upload_source='internal_import', wait=args.wait, **options)
     print(json.dumps(result, indent=2))
     return 2 if result.get('status') in ('PARTIALLY_READY', 'FAILED') else 0
